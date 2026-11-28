@@ -308,3 +308,17 @@ Leave Hawk Eye running until it says collection has stopped. After the event:
 
 Questions on the day: ask an organizer. If anything here contradicts what an organizer tells you,
 the organizer wins.
+
+---
+
+## Running this submission and what it uses
+
+Run it: `docker compose up --build` (serves port 8000). Local development: create a virtualenv, `pip install -r requirements.txt`, set `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `MODEL`, then `python server.py`. Design notes are in `MEMORY.md`.
+
+**Libraries and models (all run locally except the one runtime model):**
+- Python standard library: `sqlite3` (storage and FTS5 keyword search), `urllib`, `json`, `re`.
+- `numpy`: in-memory vector search.
+- `fastembed` (ONNX): local embeddings, default model `BAAI/bge-small-en-v1.5`, downloaded in `build.sh`.
+- `flashrank` (ONNX): local reranker, default `ms-marco-TinyBERT-L-2-v2`, downloaded in `build.sh`.
+- `dateparser`: parses date phrases in questions.
+- Runtime LLM: `deepseek/deepseek-v4.1-flash` through `OPENAI_BASE_URL` only. No agent-memory products or libraries are used.

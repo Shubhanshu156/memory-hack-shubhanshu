@@ -1,3 +1,4 @@
-# The starter uses only the standard library. Add what you need, e.g.:
-# sentence-transformers
-# numpy
+numpy
+fastembed
+flashrank
+dateparser

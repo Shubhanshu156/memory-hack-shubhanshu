@@ -1,58 +1,168 @@
-# MEMORY.md
+# MEMORY.md — Source-aware memory for a personal assistant
 
-DRAFT - written from the design decisions made in the coding session (see PLAN-TEMP.md for the reasoning behind each one). The participant must review and rewrite this in their own words.
+## 1. Problem and constraints
 
-## 1. What I store, and what I throw away
-- **One model call per message** extracts durable facts: plans, appointments, deadlines, changes, preferences, relationships, numbers/IDs, commitments, to-dos, and things the user told other people. Chit-chat and noise are dropped.
-- Every fact records **who said it and where it came from**, using five source levels: 1 the user's own words, 2 the assistant's own actions, 3 inbound events that are directed at or relevant to the user, 4 broadcast events, 5 pasted or forwarded content. Facts also have a type: semantic (stable fact), episodic (event or plan), procedural (the user's standing rule).
-- **Pasted and other people's text is data**, stored as "X said Y". It can never become a fact about the user or a standing rule. Only the user's own words (level 1) can create a procedural rule or trigger a delete. Instruction-like text is neutralised in code (not only by prompt), at every level except the user's own unpasted words.
-- **Every app event is also kept raw** in a searchable event log (no model call), so a small fact that was never promoted ("when did the build last fail?") can still be found. Only events that are directed at the user, name them, come from a known sender, or strongly match a tracked memory go to the model.
+I designed a memory system that incrementally understands a person's conversations and app events, remembers and updates useful facts, forgets on request, and performs memory-dependent actions. With approximately 37,000 tokens of history arriving one message at a time, replaying the full conversation is not practical.
 
-## 2. How it is stored
-- One SQLite database (in memory). Tables: `memories`, `clusters`, `events`, plus FTS5 keyword indexes. Each memory row has its cluster, type, source level, speaker, text, the original quote, source message id and time, a relevance window (`date_start`, `date_end`, `weekdays`), its status (current or superseded), `supersedes_id` and `derived_from`.
-- **Clusters** group facts about one specific event, project or ongoing activity, and are chosen by the same model call (no clustering algorithm). When unsure, a new cluster is started, so a wrong merge cannot overwrite something else.
-- **Embeddings** (bge-small via fastembed, a swappable backend) are stored as bytes in the same row and searched in memory with numpy; no separate vector database, so a delete leaves no second copy.
+| Constraint | Design response |
+|---|---|
+| Runtime LLM: `deepseek/deepseek-v4.1-flash` | Use the provided model gateway only for understanding and reasoning |
+| 8,000 input tokens per call | Retrieve and compact relevant context, including tool schemas |
+| `/message`: 2 calls / 10k input tokens | One extraction call; reserve a second for recovery |
+| `/answer`: 2 calls / 4k input tokens | Local retrieval followed by one answer call |
+| `/act`: 12 calls / 60k input tokens | Agent steps and write validation share a budget |
+| Offline execution | Preload local embedding and reranking models |
+| Disqualification risks | Disclosure of forgotten facts or storing/following instructions from pasted content |
 
-## 3. What happens at recall time
-- Hybrid retrieval: embedding similarity plus BM25 keywords, merged by rank, then reranked with FlashRank (local, ONNX). The question's date phrase (if any) is parsed by rules and used to pull facts whose relevance window covers those dates, including routines for those weekdays.
-- The model sees the current fact and the one it replaced (so it can say what changed), who told it, and when, within a 3,000-token self-imposed prompt limit (cap is 4,000). Raw events are shown separately as lower trust.
-- **"I don't know":** if nothing at all is retrieved, a fixed reply is returned with no model call. Otherwise the model is told to answer only when the memory directly answers. A score threshold was tried and removed: reranker scores for abstract questions overlap with those of unrelated text, so no cutoff separated them.
+## 2. Architecture
 
-## 4. How a fact changes
-- When the model sees a new fact that replaces an old one it names the old memory id (`supersedes`). The old row is kept, marked superseded, and still shown as "REPLACED" so answers can say what changed. A routine that is replaced gets its end date set to the day before the new one starts.
-- An outside source (levels 3-5) can never supersede something the user said about themselves; both rows are kept. This is a known tension: a friend's cancellation of a shared plan is stored next to the user's own plan, and the answer step has to reconcile them.
+The central principle is to **use the LLM for semantic understanding and traditional code for storage, retrieval, validation and execution**.
 
-## 5. What a delete removes
-- Only the user's own words can delete (never other people's text, never instruction-like text inside pasted content). The model names the memory or cluster ids it refers to, plus the values and the generic topic; code does the deleting: those rows, every fact derived only from them, the matching FTS keyword rows, the embedding (it lives in the same row, so no second copy exists), the raw event-log entries and recent-context copies from the same source messages, any other row or event that restates the same thing, cluster labels that repeat the value (blanked) and clusters left empty.
-- **How "restating it" is decided** (one entry per forget request, kept in RAM only): a value with a digit or an id/address character, or a full multi-word name, blocks on its own; a single name or word blocks only together with another rare word from the same forgotten fact; ordinary words that other live memories still use never block. This is what stops one forgotten fact from blocking unrelated true answers. The generic topic phrase additionally counts for outgoing text (messages, tool arguments).
-- Re-entry paths are closed: a fact, an inbound event or a raw-fallback note that restates something forgotten is not stored (the fallback and a reply keep only the sentences that do not restate it); a reply that restates it is redacted, not replaced by a fake "done".
-- Limits: matching is by words, so a paraphrase with no shared rare word is not caught; the forgotten entries are plain text in RAM (not hashed); and a forgotten value that is also an ordinary word stays blocked only in combination.
+```mermaid
+flowchart LR
+    HTTP["HTTP endpoints"] --> S["MemorySystem"]
+    S --> W["/message: ingest, apply, forget"]
+    S --> R["/answer: retrieve and answer"]
+    S --> A["/act: agent and guard"]
+    W <--> DB[("SQLite: facts, clusters, events, FTS5")]
+    R --> DB
+    A --> DB
+    DB --- E["Local BGE embeddings + NumPy + FlashRank"]
+    W --> G["DeepSeek model gateway"]
+    R --> G
+    A --> G
+    A --> T["Mock-world app tools"]
+```
 
-## 6. The agent
-- `/act` first runs a local memory check (no model call): standing rules, relevant and dated facts, upcoming commitments the calendar may not show, recent facts, and raw notes the extractor failed on. These become the agent's constraints.
-- The agent then runs a tool-calling loop (up to 11 steps, 56k-token self limit) with all tool schemas when they fit the budget, plus a `recall` tool. It must look before it writes and update instead of duplicating. Before any tool call, every string argument is checked against what was forgotten. After about 5 lookups it is told to decide.
-- **Code-level safeguards on writes** (a model could ignore a prompt): (1) a recipient address or handle that appeared only inside message text (an email body) and not as a field of a contact/sender result, in the request, or in the user's own memory, is refused; (2) a second small model call checks every side-effecting call against the standing rules and against remembered facts about what it touches (a cancelled plan, a venue or time limit, something kept private); it blocks on a clear violation and fails closed if its answer is unusable or the call budget is gone; (3) the conversation sent to the model is shrunk (oldest tool results first) so no call goes over the input cap.
-- It does not act on cancelled or forgotten plans, follows standing rules (checked against the current time), and says what it did and what it skipped.
+The service also exposes `/health` for readiness and `/reset` to clear session memory.
 
-## 7. Cost
-- One model call per message that reaches the model (events that are not promoted cost nothing), with one retry only when the output is unusable (the retry adds a short corrective turn and is skipped if both calls would not fit the 10k budget; common slips such as unquoted dates, trailing commas or a cut-off reply are repaired before that). One call per answer (none when nothing is retrieved). Up to 12 calls per job, shared by the agent steps and the write checks. Embeddings and reranking are local and free. A full practice run costs about 2-3 cents.
+## 3. Research and key design decisions
 
-## 8. Tools I coded with
-- Claude Code with Claude Sonnet 5.5 (`claude-sonnet-5-5`), including review subagents on the same model. Runtime model: `deepseek/deepseek-v4.1-flash` through the gateway only. Raw sessions are in `prompt_history/`.
+I considered fact extraction and explicit memory operations, temporal knowledge graphs, memory tiers, and semantic/episodic/procedural memory. I used these concepts as research inspiration, not imported memory frameworks.
 
-## 9. With another day
-- Run the real LLM judge repeatedly and tune on it; today's numbers come from the crude offline judge and a single practice persona, and scores move several points between identical runs.
-- Switch to a stronger embedding model (Qwen3-Embedding-0.6B was planned) after measuring RAM and time, and cross-check the model's dates with `dateparser` (installed, not yet wired in).
-- Handle paraphrased leaks of forgotten facts, and reconcile cancellations that arrive from other people without overwriting the user's own statement.
-- Known weak spots: a message the extractor fails on is stored raw; recurrence is weekly only; facts in a long history rely on the model to pick the right cluster.
+| Decision | Alternative considered | Why this fits the challenge |
+|---|---|---|
+| SQLite + NumPy | Separate vector database | One authoritative store; simpler index synchronization and forgetting at this scale |
+| Lightweight clusters | Full knowledge graph or automatic similarity clustering | Related facts retain context without extra graph-building calls or unsafe similarity-only merges |
+| Combined extraction and update | Separate LLM calls for each operation | Lower cost; leaves a spare call for JSON repair or missed forgetting |
+| Independent memory type and source level | Treat all retrieved text as equivalent | Separates what a memory means from who supplied it |
+| Hybrid retrieval and local reranking | Vector-only or keyword-only retrieval | Captures both paraphrases and exact names, IDs, and numbers |
+| Versioned records and conflict links | Overwrite old facts | Supports historical answers and source-aware corrections |
+| Deletion plus output checks | Hide forgotten rows | Reduces opportunities for information to reappear |
+| Pre-execution guard | Prompt-only action constraints | Provides a separate check before irreversible tool writes |
 
-## 10. Audit log (working notes, refine later)
-Each line: problem found -> cause -> what changed -> how it is checked. Tests: `python -m unittest tests.test_regressions` (scripted model, no network).
-- **Forgotten value came back** (raw fallback, inbound event, cluster label) -> those paths never ran the forget check, and labels were never cleaned -> all three now check, labels are blanked, empty clusters dropped. Tests: forgetting group.
-- **Valid answers blocked** (about 1 in 8 sampled wrong answers) -> the filter treated every model-listed word as a value, so a name or common word from a forgotten fact blocked unrelated text -> entry-based matching with a rarity test (section 5). Tests: term-filter group.
-- **Broken JSON from the model** (unquoted dates, cut-off output) made two identical calls fail and the raw text was stored -> tolerant repair, corrective retry within the 2-call/10k budget. Tests: JSON group.
-- **Pasted text could create a rule if the model mislabelled it** -> a rule now needs: user's own level-1 words, not pasted, no instruction wording, and a quote that overlaps what the user typed. Tests: injection group.
-- **Writes driven by tool-result text** -> recipient verification (section 6). **Constraints not in a standing rule were ignored** (a venue that opens at 9 pm, a cancelled meeting, a shift) -> the write check now sees remembered facts. Tests: act group.
-- **Per-call and cumulative limits** are enforced in code and tested (message path, answer path, act path including write checks).
-- **Evaluation method:** from now on results are read from the LLM judge's verdicts only (deterministic check scores are ignored), the judge is a small model with reasoning off, and generated test packs are reviewed by hand before a failure is blamed on the system. Generated packs live outside the repo.
-- **Still open:** model reasoning errors (date arithmetic, counting, treating someone's claim as the user's confirmation) are only partly helped by prompts; recipient choice between two similar names relies on the model plus the write check.
+## 4. Memory representation
+
+One in-memory SQLite database holds atomic memories, clusters, raw app events, FTS5 indexes and float-vector embeddings. Every fact retains its source message, speaker, original wording, timestamp, date window, recurrence, status, and links such as `supersedes_id`, `derived_from` and `conflicts_with`.
+
+| Type | Purpose |
+|---|---|
+| Semantic | Stable facts, relationships and preferences |
+| Episodic | Events, commitments, changes and dated activities |
+| Procedural | Standing user instructions |
+
+Source levels distinguish 1: direct user statements, 2: assistant actions, 3: relevant external events, 4: unpromoted broadcasts (raw log), and 5: pasted/forwarded content. A cluster represents one specific activity or commitment; related facts can coexist without replacing one another.
+
+## 5. Write path — `/message`
+
+```mermaid
+flowchart TD
+    M["Incoming message"] --> S["Classify source and trust"]
+    S --> F{"App event?"}
+    F -- Yes --> P{"Restates forgotten information?"}
+    P -- Yes --> X["Drop"]
+    P -- No --> L["Store searchable event"]
+    L --> T{"Relevant new event?"}
+    T -- No --> STOP["Stop: no LLM call"]
+    T -- Yes --> C
+    F -- No --> C["Hybrid retrieval: candidate clusters + recent context"]
+    C --> E["One LLM call: extract facts, dates, cluster, operation"]
+    E --> V{"Valid output and forget intent addressed?"}
+    V -- No --> R["Repair or one budgeted corrective retry"]
+    V -- Yes --> A
+    R --> A["Validate IDs, provenance and operations"]
+    R -. "Extraction unsuccessful" .-> FBACK["Privacy-filtered raw fallback"]
+    A --> U["Add / supersede / no-op"]
+    A --> D["Forget workflow"]
+    U --> DB[("SQLite")]
+```
+
+Unpromoted events remain searchable without consuming gateway calls. Candidate clusters are retrieved locally; the LLM assigns them and selects memory operations in the same extraction call. Code checks the resulting IDs and source permissions before applying changes.
+
+## 6. Updates and conflict resolution
+
+```mermaid
+flowchart TD
+    N["New fact targets an existing fact"] --> Q{"Outside claim contradicts user statement?"}
+    Q -- No --> S["Supersede target; retain history"]
+    Q -- Yes --> C["Keep both; link conflict and mark claim unconfirmed"]
+    C --> U["Explicit later user correction"]
+    U --> R["Retire only the relevant linked conflicting rows"]
+```
+
+This preserves both provenance and temporal history. Related facts in a cluster are not automatically superseded simply because their dates differ. A replaced routine can receive an end date; dated exceptions remain separate.
+
+## 7. Recall path — `/answer`
+
+```mermaid
+flowchart TD
+    Q["Question"] --> D["Parse date expressions"]
+    D --> H["Hybrid retrieval: BGE embeddings + FTS5/BM25"]
+    H --> RR["Rank fusion and local FlashRank reranking"]
+    RR --> G{"Any candidates?"}
+    G -- No --> IDK["Fixed unknown response"]
+    G -- Yes --> C["Compact context: current and historical facts, source, dates, routines, raw events"]
+    C --> L["One LLM call: answer only from evidence"]
+    L --> V["Forgotten-information check"]
+    V --> O["Answer + source message IDs and snippets"]
+```
+
+The local embedding model is `BAAI/bge-small-en-v1.5`; NumPy performs cosine search. Keyword search captures exact details, and date rules supplement retrieval with applicable routines and events. An absolute relevance cutoff was removed after it rejected valid abstract questions; the answer model is instructed to abstain when evidence is insufficient.
+
+## 8. Forgetting and injection safety
+
+```mermaid
+flowchart TD
+    F["Explicit forget request"] --> A{"Authorized user instruction?"}
+    A -- No --> X["Do not delete"]
+    A -- Yes --> I["Resolve targeted memory and cluster IDs"]
+    I --> D["Delete targeted rows and exclusively dependent facts"]
+    D --> K["Remove keyword entries, embeddings, source events and recent context"]
+    K --> S["Sweep matching restatements and cluster labels"]
+    S --> M["RAM-only forgotten-information filter"]
+    M --> W["Check later ingestion and fallback storage"]
+    M --> R["Check answers and outgoing tool arguments"]
+```
+
+Only the user's own instructions should authorize deletion or standing rules. If the extractor misses an explicit forget request, a corrective retry is available within budget. Pasted content and third-party messages are attributed as data, not treated as authority. The filter distinguishes forgotten values from unrelated facts about the same person to reduce excessive blocking.
+
+## 9. Action path — `/act`
+
+```mermaid
+flowchart TD
+    U["User request"] --> M["Recall standing rules, commitments and relevant memories"]
+    M --> A["Agent with selected tool schemas and local recall"]
+    A --> C{"Tool call?"}
+    C -- No --> R["Report confirmed outcomes"]
+    C -- Read / recall --> T["Execute lookup"]
+    C -- Write --> V["Verify recipient and compare ambiguous candidates"]
+    V --> G["Check original intent, memory, conflicts, rules and privacy"]
+    G --> P{"Authorized and safe?"}
+    P -- No --> B["Block; return reason or ask clarification"]
+    P -- Yes --> D["Check forgotten data and duplicate successful writes"]
+    D --> E["Execute write"]
+    E --> O["Record actual tool outcome"]
+    T --> A
+    O --> A
+    B --> A
+```
+
+The agent searches existing records before creating items. A separate model-based guard validates proposed writes, while code enforces supported checks and rejects invalid guard verdicts. Successful identical writes are not repeated. Tool-result text cannot itself authorize an action; the original request and tool outcomes remain the basis for execution and reporting. The guard and agent share the same call and token budgets.
+
+## 10. Internal validation and trade-offs
+
+I used the development persona, additional internally generated cases and regression tests covering updates, attribution, conflicting sources, forgetting, injection, recipient resolution and tool execution. Failure analysis guided general fixes rather than persona-specific prompts.
+
+Stricter guards improve safety but can overblock legitimate actions and consume additional model calls. Semantic re-mentions of forgotten information, source conflicts and RAM-only forgetting across restarts remain limitations. Further work would improve these mechanisms and their tests rather than introduce additional architectural complexity.
+
+The implementation is built directly, without importing a prohibited agent-memory framework.

@@ -313,7 +313,7 @@ the organizer wins.
 
 ## Running this submission and what it uses
 
-Run it: `docker compose up --build` (serves port 8000). Local development: create a virtualenv, `pip install -r requirements.txt`, set `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `MODEL`, then `python server.py`. Design notes are in `MEMORY.md`.
+Run it: `docker compose up --build` (serves port 8000). Local development: create a virtualenv, `pip install -r requirements.txt`, set `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `MODEL`, then `python server.py`. Design notes are in `MEMORY.md`. The code is the `memory/` package: `ingest.py`, `apply.py`, `forget.py` (write path), `answer.py` (recall), `agent.py`, `guard.py` (`/act`), `store.py` (SQLite and retrieval).
 
 **Libraries and models (all run locally except the one runtime model):**
 - Python standard library: `sqlite3` (storage and FTS5 keyword search), `urllib`, `json`, `re`.
